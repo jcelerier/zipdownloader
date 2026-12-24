@@ -15,11 +15,24 @@ using progress_callback = std::function<void(qint64, qint64)>;
 //! Argument is what went wrong, in the words of the network stack: without it
 //! a failed download is indistinguishable from any other, which is exactly the
 //! position a user hitting one is in.
+//! Empty when the download was cancelled.
 using error_callback = std::function<void(const QString&)>;
+//! Does nothing once the download is over.
+using cancel_function = std::function<void()>;
 
-//! No documentation. Fuck the police.
+//! Downloads the archive at @p url and extracts it under @p destination. The
+//! callbacks run in the calling thread, from its event loop; the extraction runs
+//! in another one, except with WebAssembly. Exactly one of @p success_cb and
+//! @p error_cb is called, unless the application quits before.
+//!
+//! The function returned, to be called in the same thread, stops all this:
+//! @p error_cb is called later, once nothing is written any more. The files
+//! extracted until then are left in place, as for any other error.
+//!
+//! Two downloads at once must not have the same @p destination: each one is
+//! extracted in a thread of its own, and they would write the same files.
 ZIPDOWNLOADER_EXPORT
-void download_and_extract(
+cancel_function download_and_extract(
     const QUrl& url,
     const QString& destination,
     const success_callback& success_cb,

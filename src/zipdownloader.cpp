@@ -12,8 +12,12 @@
 #include <QPointer>
 #include <QSet>
 #include <QTemporaryFile>
+#include <QThread>
 #include <QUrl>
 #include <QDebug>
+
+#include <atomic>
+#include <memory>
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -26,16 +30,17 @@ namespace
 //! Downloads @p url into a temporary file next to @p destination rather than in
 //! memory: support packages weigh more than a gigabyte, and holding one in RAM
 //! next to its extracted copy is how a download takes the machine down with it.
-template <typename OnSuccess, typename OnProgress, typename OnError>
+template <typename Extract, typename OnSuccess, typename OnProgress, typename OnError>
 class HTTPGet final : public QNetworkAccessManager
 {
 public:
   explicit HTTPGet(
-      QUrl url, const QString& destination, OnSuccess on_success,
+      QUrl url, const QString& destination, Extract extract, OnSuccess on_success,
       OnProgress on_progress, OnError on_error) noexcept
       // Owned by the application: quitting mid-download destroys us, and the
       // temporary file with us, instead of leaving a gigabyte behind.
       : QNetworkAccessManager{QCoreApplication::instance()},
+        m_extract{std::move(extract)},
         m_callback{std::move(on_success)},
         m_progress{std::move(on_progress)},
         m_error{std::move(on_error)}
@@ -53,8 +58,7 @@ public:
       // Reported asynchronously like every other outcome: callers do not expect
       // their error callback to run before download_and_extract returns.
       QMetaObject::invokeMethod(this, [this, msg] {
-        m_error(msg);
-        deleteLater();
+        fail(msg);
       }, Qt::QueuedConnection);
       return;
     }
@@ -76,26 +80,23 @@ public:
           if(msg.isEmpty())
             msg = write(reply->readAll());
 
-          if(msg.isEmpty())
+          if(msg.isEmpty() && !m_cancelled)
           {
               // Released before it is handed on, not just closed: on Windows a
               // closed QTemporaryFile keeps its handle, and miniz opens the
               // archive with _wfopen_s, which refuses to share it with a writer.
-              const QString fileName = m_file->fileName();
+              m_archive = m_file->fileName();
               m_file->setAutoRemove(false);
               delete m_file;
               m_file = nullptr;
-              m_callback(fileName);
-              QFile::remove(fileName);
+              start_extraction();
           }
           else
           {
-              qDebug() << "zipdownloader:" << msg;
-              m_error(msg);
+              fail(msg);
           }
 
           reply->deleteLater();
-          this->deleteLater();
     });
 
     QNetworkRequest req{std::move(url)};
@@ -137,8 +138,25 @@ public:
             this, m_progress);
 }
 
+  //! The end is told by the error callback, once nothing is written any more
+  void cancel()
+  {
+    m_cancelled = true;
+    // Not at once: aborting tells the end before it returns
+    QMetaObject::invokeMethod(this, [this] {
+      if(m_reply && m_reply->isRunning())
+        m_reply->abort();
+    }, Qt::QueuedConnection);
+  }
+
   ~HTTPGet() override
   {
+    m_cancelled = true;
+    if(m_thread)
+      m_thread->wait();
+    if(!m_archive.isEmpty())
+      QFile::remove(m_archive);
+
     // Destroyed with the application mid-download: the replies aborted by the
     // base destructor must not reach callbacks whose objects may be gone.
     disconnect(this, nullptr, this, nullptr);
@@ -156,11 +174,61 @@ private:
     return {};
   }
 
+  void start_extraction()
+  {
+#if defined(__EMSCRIPTEN__)
+    QString error;
+    auto files = m_extract(m_archive, m_cancelled, error);
+    extracted(std::move(files), error);
+#else
+    // A package of a gigabyte takes a while to write
+    m_thread.reset(QThread::create([this] {
+      QString error;
+      auto files = m_extract(m_archive, m_cancelled, error);
+      // Not lost to the destructor, which waits for this thread
+      QMetaObject::invokeMethod(this, [this, files = std::move(files), error]() mutable {
+        extracted(std::move(files), error);
+      }, Qt::QueuedConnection);
+    }));
+    // The calling thread's priority, inherited, may be one for its events only
+    m_thread->start(QThread::NormalPriority);
+#endif
+  }
+
+  void extracted(std::vector<QString> files, const QString& error)
+  {
+    // Before the callback, which may look at what is in the folder
+    QFile::remove(m_archive);
+    m_archive.clear();
+    if(!error.isEmpty() || m_cancelled)
+      return fail(error);
+    m_callback(std::move(files));
+    deleteLater();
+  }
+
+  void fail(const QString& msg)
+  {
+    if(m_cancelled)
+    {
+      m_error(QString{});
+    }
+    else
+    {
+      qDebug() << "zipdownloader:" << msg;
+      m_error(msg);
+    }
+    deleteLater();
+  }
+
+  Extract m_extract;
   OnSuccess m_callback;
   OnProgress m_progress;
   OnError m_error;
   QTemporaryFile* m_file{};
   QPointer<QNetworkReply> m_reply;
+  std::unique_ptr<QThread> m_thread;
+  QString m_archive;
+  std::atomic_bool m_cancelled{false};
   QString m_writeError;
 };
 
@@ -420,11 +488,23 @@ bool create_links(
   return true;
 }
 
-//! miniz's write callback, appending to the open QFile @p opaque. miniz writes
-//! each entry in order; anything else is reported as a failed write.
+struct output_file
+{
+  QFile& file;
+  const std::atomic_bool* stop{};
+
+  bool stopped() const noexcept { return stop && *stop; }
+};
+
+//! miniz's write callback, appending to the output_file @p opaque. miniz writes
+//! each entry in order; anything else is reported as a failed write, which ends
+//! the entry, and so does stopping.
 size_t write_to_file(void* opaque, mz_uint64 offset, const void* data, size_t size)
 {
-  auto& file = *static_cast<QFile*>(opaque);
+  const auto& output = *static_cast<const output_file*>(opaque);
+  if (output.stopped())
+    return 0;
+  auto& file = output.file;
   if (file.pos() != (qint64)offset)
     return 0;
   return file.write(static_cast<const char*>(data), (qint64)size) == (qint64)size ? size : 0;
@@ -432,7 +512,10 @@ size_t write_to_file(void* opaque, mz_uint64 offset, const void* data, size_t si
 
 //! Extracts every entry of an initialized archive under @p path: regular files
 //! with the permissions a Unix archive records, then symbolic links.
-std::vector<QString> extract_all(mz_zip_archive& zip_archive, const QString& path, QString& error)
+//! Stops when @p stop gets true, without leaving a file cut short.
+std::vector<QString> extract_all(
+    mz_zip_archive& zip_archive, const QString& path, QString& error,
+    const std::atomic_bool* stop = nullptr)
 {
   std::vector<QString> files;
 
@@ -510,6 +593,9 @@ std::vector<QString> extract_all(mz_zip_archive& zip_archive, const QString& pat
   QString lastDir;
   for (int i = 0; i < fileCount; i++)
   {
+    if (stop && *stop)
+      return {};
+
     const QString& fileName = names[i];
     if (fileName.isEmpty())
       continue;
@@ -548,8 +634,14 @@ std::vector<QString> extract_all(mz_zip_archive& zip_archive, const QString& pat
                   .arg(fileName, destFile, out.errorString());
       return {};
     }
-    if (!mz_zip_reader_extract_to_callback(&zip_archive, i, write_to_file, &out, 0))
+    output_file output{out, stop};
+    if (!mz_zip_reader_extract_to_callback(&zip_archive, i, write_to_file, &output, 0))
     {
+      if (output.stopped())
+      {
+        out.remove();
+        return {};
+      }
       const QString reason = out.error() != QFileDevice::NoError
           ? out.errorString()
           : QString::fromUtf8(mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)));
@@ -590,8 +682,9 @@ std::vector<QString> unzip_all_files_to_folder(
   return files;
 }
 
-std::vector<QString> unzip_all_files_to_folder(
-    const QString& zipFile, const QString& path, QString& error)
+static std::vector<QString> unzip_file(
+    const QString& zipFile, const QString& path, QString& error,
+    const std::atomic_bool* stop)
 {
   mz_zip_archive zip_archive;
   memset(&zip_archive, 0, sizeof(zip_archive));
@@ -599,40 +692,44 @@ std::vector<QString> unzip_all_files_to_folder(
   if (!mz_zip_reader_init_file(&zip_archive, zipFile.toUtf8().constData(), 0))
     return {};
 
-  auto files = extract_all(zip_archive, path, error);
+  auto files = extract_all(zip_archive, path, error, stop);
   mz_zip_reader_end(&zip_archive);
   return files;
 }
 
-void download_and_extract(
+std::vector<QString> unzip_all_files_to_folder(
+    const QString& zipFile, const QString& path, QString& error)
+{
+  return unzip_file(zipFile, path, error, nullptr);
+}
+
+cancel_function download_and_extract(
     const QUrl& url,
     const QString& destination,
     const success_callback& success_cb,
     const progress_callback& progress_cb,
     const error_callback& error_cb)
 {
-    new HTTPGet{
+    auto download = new HTTPGet{
         url, destination,
-        [=] (const QString& zipFile) {
-          QString error;
-          auto files = unzip_all_files_to_folder(zipFile, destination, error);
-          if(files.empty())
-          {
-            // What came back is not a zip we can read: an HTML error page, a
-            // truncated body, an archive we cannot open. Reporting that as a
-            // success with nothing in it is how a download "does nothing".
-            if(error.isEmpty())
-              error = QStringLiteral(
-                          "The downloaded archive could not be read (%1 bytes).")
-                          .arg(QFileInfo{zipFile}.size());
-            qDebug() << "zipdownloader:" << error;
-            error_cb(error);
-            return;
-          }
-          success_cb(std::move(files));
+        [destination] (const QString& zipFile, const std::atomic_bool& stop, QString& error) {
+          auto files = unzip_file(zipFile, destination, error, &stop);
+          // What came back is not a zip we can read: an HTML error page, a
+          // truncated body, an archive we cannot open. Reporting that as a
+          // success with nothing in it is how a download "does nothing".
+          if(files.empty() && error.isEmpty())
+            error = QStringLiteral(
+                        "The downloaded archive could not be read (%1 bytes).")
+                        .arg(QFileInfo{zipFile}.size());
+          return files;
         },
+        success_cb,
         progress_cb,
         error_cb
+    };
+    return [d = QPointer<QObject>{download}, download] {
+      if(d)
+        download->cancel();
     };
 }
 
